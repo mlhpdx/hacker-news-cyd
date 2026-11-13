@@ -1,6 +1,6 @@
 # Hacker News on Cheap Yellow Display (CYD)
 
-A playful demonstration of real-time Hacker News comment streaming to an ESP32-based "Cheap Yellow Display" (CYD) using UDP over WireGuard instead of traditional HTTP/TLS. Because sometimes the simple path is the most fun.
+A playful demonstration of real-time Hacker News comment streaming to an ESP32-based "Cheap Yellow Display" (CYD) using CoAP over WireGuard instead of traditional HTTP/TLS. Because sometimes the untrodden path is the most fun.
 
 ![Project Banner](https://img.shields.io/badge/ESP32-CYD-orange) ![AWS Lambda](https://img.shields.io/badge/AWS-Lambda-yellow) ![WireGuard](https://img.shields.io/badge/VPN-WireGuard-blue) ![UDP](https://img.shields.io/badge/Protocol-UDP-green)
 
@@ -36,10 +36,13 @@ graph LR
 
 ### How It Works
 
-1. **CYD sends heartbeat** - Every 10 seconds, the display sends a UDP packet with the last item ID it received
-2. **Lambda fetches next item** - The backend retrieves the next HN comment from Firebase
-3. **Response delivered** - The comment is sent back as a UDP packet (limited to MTU size)
-4. **Display updates** - The CYD shows the new comment with author and text
+1. **Poll metadata** - CYD sends a CoAP `GET /items?since=<cursor>` for up to 20 item IDs and Unix timestamps. `since=0` starts at the latest item.
+2. **Queue items** - The response includes a continuation cursor and `more` flag. The device buffers up to 40 entries without skipping undisplayed items.
+3. **Fetch on display** - CYD sends `GET /items/<id>` only when that item's display time arrives.
+4. **Replay cadence** - Consecutive HN timestamp differences determine normal display intervals, with a two-second minimum. Queue growth gradually speeds playback up to 4x, with a one-second catch-up minimum and no skipped items.
+5. **Keep NAT open** - When no other packets have been sent for 15 seconds, CYD sends an empty CoAP CON ping.
+
+The gateway uses the **CoAP+ formatter** for structured Lambda events and replies. The firmware still polls; Observe, Packet Sources, and a Firebase streaming worker are not part of this step. Deploy backend and firmware together: the previous four-byte protocol is no longer supported.
 
 ```mermaid
 sequenceDiagram
@@ -49,18 +52,24 @@ sequenceDiagram
     participant LM as Lambda Function
     participant HN as HN Firebase API
 
-    CYD->>WG: Heartbeat UDP (last_item_id)
+    CYD->>WG: CoAP GET /items?since=cursor
     WG->>PX: Encrypted packet
     PX->>LM: Invoke with packet
-    LM->>HN: GET /v0/item/{id+1}.json
-    HN-->>LM: Comment data (JSON)
+    LM->>HN: GET maxitem and up to 20 item records
+    HN-->>LM: Item IDs and timestamps
+    LM-->>PX: CoAP+ metadata response
+    PX-->>CYD: CoAP JSON batch and cursor
+    CYD->>PX: CoAP GET /items/id when due
+    PX->>LM: Structured CoAP+ request
+    LM->>HN: GET /v0/item/id.json
+    HN-->>LM: Item content
     LM->>LM: Convert HTML to Markdown
     LM->>LM: Transliterate to ASCII
-    LM->>LM: Truncate to 800 chars
+    LM->>LM: Limit complete display text to 900 ASCII bytes
     LM-->>PX: UDP response packet
     PX-->>WG: Encrypted packet
     WG-->>CYD: Comment data
-    CYD->>CYD: Display on screen
+    CYD->>CYD: Display; wait for next timestamp interval
 ```
 
 ## 📁 Project Structure
@@ -123,7 +132,7 @@ pio run --target upload    # Upload firmware
 
 - ✅ Real-time HN comment streaming
 - ✅ WireGuard encrypted tunnel
-- ✅ Stateless UDP protocol (no connection management)
+- ✅ CoAP GET batches with bounded client buffering
 - ✅ Serverless architecture (pay per packet)
 - ✅ Markdown rendering from HTML
 - ✅ ASCII transliteration for display compatibility
@@ -139,23 +148,20 @@ pio run --target upload    # Upload firmware
 4. **Privacy** - WireGuard provides encryption without TLS complexity
 5. **Fun** - Because we can! 🎉
 
-For a device that polls for updates periodically, UDP + WireGuard is beautifully simple.
+CoAP supplies standard GET request/response semantics over UDP, while WireGuard protects the traffic.
 
-## 📊 Protocol "Specification"
+## 📊 Protocol
 
-### Request Packet (CYD → Lambda)
-```
-Bytes 0-3: last_item_id (uint32_t, little-endian)
-```
+CoAP v1 over UDP inside WireGuard, using confirmable GETs:
 
-### Response Packet (Lambda → CYD)
-```
-Bytes 0-3:   item_id (uint32_t)
-Byte  4:     author_length (uint8_t, includes null terminator)
-Bytes 5-N:   author (ASCII string)
-Byte  N+1:   null terminator (0x00)
-Bytes N+2-*: item_text (ASCII string, truncated to MTU)
-```
+| Resource | Response |
+|----------|----------|
+| `/items?since=123` | `2.05`, JSON: `{"items":[{"id":124,"time":1700000000}],"next":124,"more":false}` |
+| `/items/124` | `2.05`, text/plain: display-ready author and item content |
+
+`next` is a metadata scan cursor, not the last displayed item. Requests scan at most 20 consecutive IDs and stop before temporarily unavailable records. Deleted records without timestamps may advance the cursor without a queue entry. All HN item types, including comments, remain eligible.
+
+See the [backend protocol documentation](hacker-news-backend/README.md#coap-resources) for response limits and error semantics.
 
 ## 🔒 Security
 
@@ -178,7 +184,7 @@ Bytes N+2-*: item_text (ASCII string, truncated to MTU)
 ### Backend
 - .NET 10 with Native AOT compilation
 - AWS Lambda with Proxylity UDP Gateway
-- PacketDotNet for UDP packet manipulation
+- CoAP+ formatter for structured protocol/payload translation
 - Html2Markdown for content conversion
 - AnyAscii for character transliteration
 
@@ -190,12 +196,12 @@ Bytes N+2-*: item_text (ASCII string, truncated to MTU)
 
 ## 🎯 Design Decisions
 
-**Protocol Reliability**: UDP doesn't ensure delivery at the transport layer, but this protocol achieves reliability through design. The client always sends the last item ID it received, so missed packets (request or response) don't cause skipped comments. The next poll simply fetches the subsequent item. This is eventual reliability without TCP's rigid overhead.
+**Protocol Reliability**: Confirmable CoAP GETs use bounded exponential-backoff retransmissions. Metadata cursors advance only after a validated batch has been queued; items leave the queue only after content is received and displayed. Failed exchanges retain both cursor and queue. State is in RAM: rebooting deliberately starts at the latest item again.
 
 **Other Aspects**:
-- MTU-limited messages (~1400 bytes max) means truncating comments, but that matches display modest capabilities
-- Sequential comment fetching (as they happen)
-- No buffering
+- Single-datagram responses fit the client's 1024-byte receive buffer; content is capped at 900 ASCII bytes
+- Metadata batches separate discovery from on-demand content retrieval
+- A 40-entry queue bounds memory; adaptive playback catches up when possible, but the one-second catch-up minimum plus network latency can still limit throughput
 
 ## 🤝 Contributing
 

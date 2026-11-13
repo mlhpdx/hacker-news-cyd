@@ -66,31 +66,142 @@
             }
           ]
         },
-        "Policies": [
+        "ManagedPolicyArns": [
           {
-            "PolicyName": "AllowLambdaInvoke",
-            "PolicyDocument": {
-              "Version": "2012-10-17",
-              "Statement": [
+            "Fn::GetAtt": [
+              "DestinationManagedPolicy",
+              "PolicyArn"
+            ]
+          }
+        ]
+      }
+    },
+    "DestinationManagedPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "Lambda",
+              "Effect": "Allow",
+              "Action": [
+                "lambda:InvokeFunction"
+              ],
+              "Resource": [
                 {
-                  "Sid": "Lambda",
-                  "Effect": "Allow",
-                  "Action": [
-                    "lambda:InvokeFunction"
-                  ],
-                  "Resource": [
-                    {
-                      "Fn::GetAtt": [
-                        "Lambda",
-                        "Arn"
-                      ]
-                    }
+                  "Fn::GetAtt": [
+                    "Lambda",
+                    "Arn"
                   ]
                 }
               ]
+            },
+            {
+              "Sid": "Metrics",
+              "Effect": "Allow",
+              "Action": "cloudwatch:PutMetricData",
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "cloudwatch:namespace": "Proxylity/UDP Gateway"
+                }
+              }
+            },
+            {
+              "Sid": "Logs",
+              "Effect": "Allow",
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${DestinationLogGroup}:log-stream:*"
+              }
             }
+          ]
+        }
+      }
+    },
+    "ListenerLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/proxylity/${AWS::StackName}/listener"
+        }
+      }
+    },
+    "DestinationLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/proxylity/${AWS::StackName}/destinations"
+        }
+      }
+    },
+    "ListenerObservabilityRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Fn::FindInMap": [
+                    "ProxylityConfig",
+                    {
+                      "Ref": "AWS::Region"
+                    },
+                    "ServiceRole"
+                  ]
+                }
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          {
+            "Fn::GetAtt": [
+              "ListenerObservabilityManagedPolicy",
+              "PolicyArn"
+            ]
           }
         ]
+      }
+    },
+    "ListenerObservabilityManagedPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "Metrics",
+              "Effect": "Allow",
+              "Action": "cloudwatch:PutMetricData",
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "cloudwatch:namespace": "Proxylity/UDP Gateway"
+                }
+              }
+            },
+            {
+              "Sid": "Logs",
+              "Effect": "Allow",
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ListenerLogGroup}:log-stream:*"
+              }
+            }
+          ]
+        }
       }
     },
     "Listener": {
@@ -117,11 +228,9 @@
         ],
         "Peers": [
           {
-            "PublicKey": { "Ref": "DevicePublicKey" },
-            "AllowedIPs": [
-              "10.10.10.10/32",
-              "::/0"
-            ]
+            "PublicKey": {
+              "Ref": "DevicePublicKey"
+            }
           }
         ],
         "ClientRestrictions": {
@@ -131,9 +240,61 @@
             }
           ]
         },
+        "DecapsulatedDelivery": true,
+        "MetricsEnabled": true,
+        "LogGroupName": {
+          "Ref": "ListenerLogGroup"
+        },
+        "Role": {
+          "Arn": {
+            "Fn::GetAtt": [
+              "ListenerObservabilityRole",
+              "Arn"
+            ]
+          }
+        },
         "Destinations": [
           {
-            "Description": "Delivers to the wireguard echo lambda, which responds to ICMP pings and UDP.",
+            "Name": {
+              "Fn::Sub": "${AWS::StackName}-${AWS::Region}-coap"
+            },
+            "Description": "CoAP GET metadata batches and on-demand item content.",
+            "Formatter": "coap+",
+            "FilterExpression": "(u8[0] & 0xc0) == 0x40",
+            "MetricsEnabled": true,
+            "LogGroupName": {
+              "Ref": "DestinationLogGroup"
+            },
+            "Role": {
+              "Arn": {
+                "Fn::GetAtt": [
+                  "DestinationRole",
+                  "Arn"
+                ]
+              }
+            },
+            "Batching": {
+              "Count": 100,
+              "TimeoutInSeconds": 0.1
+            },
+            "DestinationArn": {
+              "Fn::GetAtt": [
+                "Lambda",
+                "Arn"
+              ]
+            }
+          },
+          {
+            "Name": {
+              "Fn::Sub": "${AWS::StackName}-${AWS::Region}-ntp"
+            },
+            "Description": "NTP v3/v4 client requests over the WireGuard tunnel.",
+            "Formatter": "base64",
+            "FilterExpression": "u8[0] == 0x1b || u8[0] == 0x23",
+            "MetricsEnabled": true,
+            "LogGroupName": {
+              "Ref": "DestinationLogGroup"
+            },
             "Role": {
               "Arn": {
                 "Fn::GetAtt": [

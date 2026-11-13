@@ -9,10 +9,13 @@ Real-time Hacker News comment viewer for ESP32-based "Cheap Yellow Display" devi
 This ESP32 firmware:
 - Connects to your WiFi network
 - Establishes a WireGuard VPN tunnel
-- Sends UDP heartbeat packets every 10 seconds
-- Receives and displays HN comments as they are posted
-- Auto-adjusts screen brightness based on ambient light
 - Syncs time via NTP over the VPN tunnel
+- Polls CoAP metadata batches of up to 20 IDs and Unix timestamps
+- Prefetches one item's content ahead and holds it until its scheduled display time
+- Shows a scannable QR code for the public repository when anywhere in the orange header is touched
+- Uses timestamp differences for cadence, speeding up as the queue grows with a one-second catch-up minimum
+- Sends an empty CoAP ping after 15 seconds without other outbound traffic to keep NAT open
+- Auto-adjusts screen brightness based on ambient light
 
 ## 📺 Hardware Requirements
 
@@ -37,9 +40,9 @@ TFT Display (ILI9341):
 - CS:   15
 - DC:   2
 - RST:  (not used, tied to 3.3V)
-- MOSI: 23
-- MISO: 19
-- CLK:  18
+- MOSI: 13
+- MISO: 12
+- CLK:  14
 - BL:   21 (backlight, PWM controlled)
 
 Touchscreen (XPT2046):
@@ -122,27 +125,20 @@ Defined in [platformio.ini](platformio.ini):
 lib_deps = 
   lvgl/lvgl@^9.3.0                          # GUI library
   bodmer/TFT_eSPI@^2.5.43                   # Display driver
-  PaulStoffregen/XPT2046_Touchscreen@^1.4   # Touch driver
-  ciniml/WireGuard-ESP32@^0.1.5             # VPN client
+  https://github.com/PaulStoffregen/XPT2046_Touchscreen.git#v1.4
+  https://github.com/JULITHCH/arduino-wireguard.git#4d214e7c38a516fe3133eef8404aee7b35a1a504
+  bblanchon/ArduinoJson@^7.4.2              # Metadata parsing
 ```
 
 ### LVGL Configuration
 
-This project uses LVGL 9.3 for the GUI. **Important:** You must use a compatible `lv_conf.h` file.
-
-If you encounter build errors:
-1. Download `lv_conf.h` from [RandomNerdTutorials CYD Guide](https://randomnerdtutorials.com/cyd-lvgl/)
-2. Place it in the project root or lib directory
-3. Uncomment `#define LV_CONF_INCLUDE_SIMPLE` if needed
+The repository includes [include/lv_conf.h](include/lv_conf.h) for LVGL 9. PlatformIO adds the directory to the include path, so no copying into the installed library is needed. It enables RGB565, the TFT_eSPI driver and Montserrat 16, with a 32 KiB LVGL memory pool. Unused widgets are disabled and link-time optimization is enabled to fit the default application partition.
 
 ### TFT_eSPI Configuration
 
-The TFT_eSPI library requires a `User_Setup.h` configuration for the CYD.
+PlatformIO configures TFT_eSPI for the documented ILI9341 CYD pinout in `platformio.ini`; no library file edits are needed. Adjust the build flags for a different display.
 
-If display doesn't work:
-1. Download `User_Setup.h` from [RandomNerdTutorials](https://randomnerdtutorials.com/cyd-lvgl/)
-2. Place it in `.pio/libdeps/esp32dev/TFT_eSPI/`
-3. Or modify your global TFT_eSPI configuration
+The project uses pioarduino 55.03.37 (Arduino 3.3.7) and a pinned WireGuard fork. It resolves the endpoint before initializing the fork's lwIP interface under the TCP/IP core lock, then waits for a peer handshake before starting UDP. A successful build alone does not verify display pins or live WireGuard/NAT behavior.
 
 ## 🔧 Configuration Details
 
@@ -172,7 +168,8 @@ int wg_peer_port = 1234;                     // Server WireGuard port
 ```cpp
 IPAddress remote_vpn_ip(10, 10, 10, 10);    // Lambda VPN IP
 int remote_vpn_port = 1010;                  // Lambda UDP port
-unsigned long send_interval = 10000;         // Heartbeat interval (ms)
+constexpr unsigned long POLL_INTERVAL_MS = 10000;  // Metadata poll interval
+constexpr unsigned long KEEPALIVE_INTERVAL_MS = 15000;
 ```
 
 Feel free to modify these to your needs. The `wg_local_vpn_ip` in particular may need adjusted if you're actuall on a `10.../16` network.
@@ -200,24 +197,21 @@ stateDiagram-v2
 
 ### Main Loop
 
-In `STATE_READY`, the device:
+Once the backlight is initialized, the main loop reads the LDR and adjusts brightness independently of WiFi or VPN connection state. In `STATE_READY`, the device:
 
-1. **Adjusts Brightness** - Reads LDR sensor and adjusts backlight
-2. **Receives UDP** - Checks for incoming packets from backend
-3. **Sends Heartbeat** - Every 10 seconds, sends current `last_item_id`
-4. **Syncs Time** - Every 15 minutes, updates via NTP
+1. **Receives UDP** - Checks for incoming packets from backend
+2. **Services CoAP** - Retries outstanding GETs, prefetches content, fills the metadata queue, and sends idle keepalives
+3. **Syncs Time** - Every 15 minutes, updates via NTP
 
 ```cpp
 void loop() {
+  if (backlight_initialized) adjust_brightness();
   lv_task_handler();  // Process GUI events
   
   switch (state) {
     case STATE_READY:
-      adjust_brightness();
       receive_udp();
-      if (send_data && millis() - last_send > send_interval) {
-        send_udp();
-      }
+      service_coap();
       if (millis() - last_ntp_sync > ntp_sync_interval) {
         synchronize_time();
       }
@@ -227,40 +221,27 @@ void loop() {
 }
 ```
 
-### UDP Protocol
+### CoAP protocol and playback
 
-**Outgoing packet (heartbeat):**
-```cpp
-void send_udp() {
-  Udp.beginPacket(remote_vpn_ip, remote_vpn_port);
-  Udp.write((uint8_t*)&last_item_id, sizeof(last_item_id));
-  Udp.endPacket();
-}
-```
+- `GET /items?since=0` starts at the latest HN item. Subsequent requests use the last validated metadata `next` cursor.
+- JSON replies contain `items` (`id`/`time` pairs), `next`, and `more`. All item types, including comments, are eligible.
+- A 40-entry RAM queue accepts complete batches of at most 20 entries. Metadata is polled every ten seconds when there is room; `more=true` permits immediate continuation while room remains.
+- `GET /items/<id>` fetches plain-text content for the queue head one item ahead. The firmware holds it until that item's scheduled display time; bodies consisting only of `[delayed]`, `[dead]`, or `[flagged]` are skipped immediately, ignoring the backend's `*username*` author line and surrounding whitespace.
+- With one item queued, the interval is `max(2 seconds, next.time - previous.time)`, measured from the preceding actual display. Each additional queued item adds 0.1x playback speed, up to 4x at 31 queued items. Divide the normal interval by that speed, with a one-second minimum during catch-up. Playback slows back toward normal as the queue drains; ordinary posts are not skipped, and placeholders do not consume a display interval.
+- Network delays can still lengthen intervals, and sustained arrivals faster than the one-second minimum plus fetch time can still build a backlog. Serial `Playback` messages report queue depth and the selected delay. Very long timestamp gaps saturate at about 49 days before speed adjustment; equal or decreasing timestamps use the normal two-second interval before adjustment.
+- Confirmable requests use a four-byte token and up to four retransmissions with exponential backoff starting at a randomized 2-3 seconds. Exhausted exchanges and errors retry after ten seconds without dropping entries.
+- Idle keepalives are empty CON messages; RST replies indicate transport reachability without fetching HN. Quiet periods do not restart the UDP socket.
+- Unexpected source endpoints, oversized/truncated messages, unmatched tokens, unsupported options and invalid payloads are rejected. The complete response must fit a 1024-byte receive buffer.
 
-**Incoming packet (HN comment):**
-```cpp
-void receive_udp() {
-  while ((c = Udp.parsePacket()) > 0) {
-    int l = Udp.read(buffer, min(c, 1024 - 1));
-    
-    // Parse response
-    last_item_id = *(uint32_t*)buffer;
-    int author_len = *(uint8_t*)(buffer + 4);
-    char* author = buffer + 5;
-    char* item = author + author_len;
-    
-    // Display on screen
-    lv_label_set_text_fmt(text_label, "*%s*\n%s", author, item);
-  }
-}
-```
+This is polling, not Observe. Queue/cursor state survives transport retries in RAM but is not written to flash; rebooting starts at the latest item. A sustained arrival rate faster than playback can still build a backlog.
+
+Deploy matching backend and firmware versions: the previous four-byte protocol is incompatible. See [backend resources](../hacker-news-backend/README.md#coap-resources).
 
 ### Display Layout
 
 ```
 ┌─────────────────────────────┐
-│ Hacker News          [Y18]  │ ← Header and Icon
+│ Hacker News       [QR][Y18] │ ← Header and Icons
 │┌───────────────────────────┐│
 ││ This is the comment text  ││
 ││ displayed in the scrollable│ ← Scrollable text area
@@ -272,7 +253,7 @@ void receive_udp() {
 └─────────────────────────────┘
 ```
 
-The Y18 logo is displayed from `y18.c` image file.
+The Y18 logo is displayed from `y18.c`. Touch anywhere in the orange header, including the title or either icon, to show a QR code for the public GitHub repository; tap the QR screen to return. LVGL generates the QR code in memory, so it does not need to be stored in LittleFS.
 
 ## 🔍 Troubleshooting
 
@@ -320,11 +301,11 @@ The Y18 logo is displayed from `y18.c` image file.
 
 **Error:** `lv_conf.h: No such file or directory`
 
-**Solution:** Download compatible lv_conf.h for LVGL 9.x
+**Solution:** Build from this project directory with PlatformIO so that the include path and `LV_CONF_INCLUDE_SIMPLE` build flag in `platformio.ini` are applied.
 
-**Error:** `User_Setup.h not configured for ILI9341`
+**Display pins differ from the documented CYD pinout**
 
-**Solution:** Use CYD-specific User_Setup.h file
+**Solution:** Update the TFT_eSPI build flags in `platformio.ini` for your hardware.
 
 ### Serial Monitor
 
@@ -350,24 +331,20 @@ State: READY
 
 ## 🎛️ Customization
 
-### Change Heartbeat Interval
+### Change Polling / Keepalive Intervals
 
 ```cpp
-unsigned long send_interval = 10000;  // 10 seconds (default)
+constexpr unsigned long POLL_INTERVAL_MS = 10000;
+constexpr unsigned long KEEPALIVE_INTERVAL_MS = 15000;
 ```
 
-Faster = more real-time, but more battery/bandwidth.
+Shorter metadata intervals reduce idle discovery latency but increase traffic. Keepalive timing must remain shorter than your network's NAT timeout; metadata polling can pause when the queue is full.
 
 ### Adjust Auto-Brightness
 
-```cpp
-void adjust_brightness() {
-  // Change min/max brightness (0-4095)
-  ledcAnalogWrite(LEDC_CHANNEL_0, 
-    min(max(100, 4095 - smooth_ldr), 2048),  // Min 100, Max 2048
-    4095);
-}
-```
+Brightness is updated independently of network readiness. Serial `Backlight` diagnostics every two seconds report the raw and averaged LDR readings, requested brightness and actual PWM duty.
+
+The GPIO34 LDR uses explicit 12-bit ADC readings at 0 dB attenuation, with a 50-sample running average (approximately one second at the 20 ms sampling interval) to reduce flicker. At startup, only collected samples contribute to the average. [backlight.h](src/backlight.h) maps the measured light range (0 in room light to approximately 1900 when covered) linearly to PWM duty 2048 down to 100, clamping outside that range. Adjust `BRIGHT_READING` and `DARK_READING` for your board using the serial diagnostics; `MIN_DUTY` and `MAX_DUTY` set the brightness limits on the 0–4095 PWM scale.
 
 ### Modify Display Font
 
@@ -390,14 +367,7 @@ See [TZ Database](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) 
 
 ## 📊 Performance
 
-Typical resource usage:
-
-- **RAM:** ~40KB used (out of ~320KB available)
-- **Flash:** ~1.2MB firmware (out of ~4MB available)
-- **Power:** ~150mA @ 5V when active (display on)
-- **WiFi:** ~10KB/hour data transfer
-
-Battery operation is possible with a 18650 battery (expected ~6-8 hours runtime).
+Metadata buffering is bounded to 40 entries, with one prefetched content buffer, a 1024-byte receive buffer and a 128-byte outgoing request buffer. Measure RAM/flash with `pio run` using your actual LVGL/TFT configuration. Network traffic includes metadata polls, prefetched content, retries and idle keepalives; power and bandwidth depend on activity and display settings.
 
 ## 🔒 Security Notes
 
@@ -421,6 +391,9 @@ Battery operation is possible with a 18650 battery (expected ~6-8 hours runtime)
 hacker-news-display/
 ├── src/
 │   ├── hacker_news_cyd.ino      # Main firmware
+│   ├── coap.h                  # Bounded CoAP codec and timestamp timing
+│   ├── hn_content.h            # Hacker News content filtering
+│   ├── backlight.h             # LDR-to-PWM mapping and calibration limits
 │   └── y18.c                     # Y Combinator logo image
 ├── data/
 │   └── config.txt                # Configuration file
@@ -432,10 +405,23 @@ hacker-news-display/
 
 Example: Add support for filtering comments by score:
 
-1. Modify UDP request to include filter criteria
+1. Extend the CoAP GET query contract with filter criteria
 2. Update backend to handle filter parameter
 3. Display filter UI on touchscreen
 4. Store filter preference in LittleFS
+
+### Protocol checks
+
+The portable [codec and content checks](tests/coap_checks.cpp) cover GET encoding, response decoding, malformed/truncated packets, timestamp cadence and Hacker News placeholder filtering. From a Visual Studio Developer Command Prompt at the repository root:
+
+```bat
+cl /nologo /EHsc /std:c++14 /W4 /WX hacker-news-display\tests\coap_checks.cpp /Fo:%TEMP%\coap_checks.obj /Fe:%TEMP%\coap_checks.exe
+%TEMP%\coap_checks.exe
+cl /nologo /EHsc /std:c++14 /W4 /WX hacker-news-display\tests\backlight_checks.cpp /Fo:%TEMP%\backlight_checks.obj /Fe:%TEMP%\backlight_checks.exe
+%TEMP%\backlight_checks.exe
+```
+
+After deploying the matching backend and uploading firmware, verify startup at the latest item, continuation over more than 20 IDs, timestamp-based playback, recovery after packet loss, idle NAT keepalives and tunneled NTP. These require the actual gateway and device.
 
 ### Debugging
 
